@@ -6,7 +6,6 @@ import math
 import os
 import re
 import sqlite3
-import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
@@ -21,7 +20,7 @@ from nba_api.stats.static import players, teams
 
 # --- CONFIGURACIÓN GENERAL ---
 st.set_page_config(
-    page_title="NBA Quant Analyzer v3.4 Pro",
+    page_title="NBA Quant Analyzer v3.5 Pro",
     page_icon="🏀",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -33,6 +32,34 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# ==========================================================
+# PROTECCIÓN CON CONTRASEÑA (EVITA GASTO DE API POR TERCEROS)
+# ==========================================================
+def check_app_password():
+    try:
+        pwd_real = str(st.secrets.get("APP_PASSWORD", "")).strip()
+    except Exception:
+        pwd_real = ""
+    if not pwd_real:
+        return  # Si no configuraste APP_PASSWORD en Secrets, entra directo
+    if st.session_state.get("auth_ok"):
+        return
+
+    st.title("🔒 NBA Quant Analyzer Pro")
+    st.caption("Acceso privado para proteger tu Bankroll y tu cuota mensual de API.")
+    with st.form("login_form"):
+        pwd_in = st.text_input("Contraseña de acceso", type="password")
+        entrar = st.form_submit_button("Entrar", type="primary")
+    if entrar:
+        if pwd_in == pwd_real:
+            st.session_state["auth_ok"] = True
+            st.rerun()
+        else:
+            st.error("Contraseña incorrecta.")
+    st.stop()
+
+check_app_password()
+
 try:
     DEFAULT_API_KEY = str(st.secrets.get("SGO_API_KEY", "")).strip()
 except Exception:
@@ -41,6 +68,8 @@ except Exception:
 DB_PATH = "apuestas_nba.db"
 CACHE_ODDS_GAMES_FILE = "cache_odds_games.json"
 CACHE_SGO_EVENTS_FILE = "cache_sgo_events.json"
+SGO_MONTHLY_LIMIT = 2500
+REFRESH_COOLDOWN_MIN = 45
 
 ODDS_BASE_URL = "https://api.the-odds-api.com/v4/sports/basketball_nba"
 SGO_EVENTS_URL = "https://api.sportsgameodds.com/v2/events"
@@ -73,7 +102,6 @@ SGO_STAT_MAP = {
 # UTILIDADES DE TEXTO, TIEMPO Y CUOTAS
 # ==========================================================
 def normalize_name(name):
-    """Elimina tildes, puntuación y sufijos (Jr., II, III) para cruces exactos."""
     if not name:
         return ""
     nfkd = unicodedata.normalize("NFKD", str(name))
@@ -84,7 +112,6 @@ def normalize_name(name):
     return " ".join(tokens)
 
 def parse_minutes(val):
-    """Convierte minutos de nba_api ('34:15', '34', 34.0, None) a float seguro."""
     if pd.isna(val):
         return 0.0
     if isinstance(val, (int, float, np.number)):
@@ -102,7 +129,6 @@ def parse_minutes(val):
         return 0.0
 
 def american_to_decimal(odds_val):
-    """Convierte cuota americana ('-110', '+125') a decimal (1.909, 2.25)."""
     if odds_val is None or odds_val == "":
         return None
     try:
@@ -118,7 +144,6 @@ def american_to_decimal(odds_val):
         return None
 
 def detectar_descanso(df_p):
-    """Calcula días de descanso desde el último partido registrado."""
     if df_p.empty or "GAME_DATE_DT" not in df_p.columns:
         return None, False
     last_dt = df_p["GAME_DATE_DT"].dropna().max()
@@ -128,6 +153,15 @@ def detectar_descanso(df_p):
     dias = int((hoy - last_dt.normalize()).days) - 1
     es_b2b = (dias == 0)
     return max(0, dias), es_b2b
+
+def minutos_desde_actualizacion(updated_at_str):
+    if not updated_at_str:
+        return 9999
+    try:
+        dt = datetime.strptime(updated_at_str, "%Y-%m-%d %H:%M")
+        return max(0, int((datetime.now() - dt).total_seconds() // 60))
+    except Exception:
+        return 9999
 
 # ==========================================================
 # BASE DE DATOS HÍBRIDA: SUPABASE (NUBE) + SQLITE (LOCAL)
@@ -144,11 +178,11 @@ def get_supabase_config():
         pass
     return None, None
 
-def supabase_headers(key):
+def supabase_headers(key, prefer="return=representation"):
     headers = {
         "apikey": key,
         "Content-Type": "application/json",
-        "Prefer": "return=representation",
+        "Prefer": prefer,
     }
     if key.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {key}"
@@ -279,7 +313,7 @@ def cargar_apuestas():
 init_db()
 
 # ==========================================================
-# CACHÉ EN DISCO (0 CRÉDITOS AL REINICIAR)
+# CACHÉ PERSISTENTE EN SUPABASE + DISCO (AHORRO MÁXIMO DE API)
 # ==========================================================
 def load_disk_cache(filepath):
     if os.path.exists(filepath):
@@ -297,8 +331,87 @@ def save_disk_cache(filepath, data, remaining="N/A", markets=None):
         "markets": markets or [],
         "data": data
     }
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
+    try:
+        with open(filepath, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except Exception:
+        pass
+    return payload
+
+def save_json_to_supabase_cache(cache_key, payload_dict):
+    """Guarda JSON comprimido en la tabla nba_cache de Supabase (persiste entre reinicios y dispositivos)."""
+    url, key = get_supabase_config()
+    if not url:
+        return False
+    try:
+        raw_json = json.dumps(payload_dict, ensure_ascii=False).encode("utf-8")
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+            gz.write(raw_json)
+        b64_str = base64.b64encode(buf.getvalue()).decode("ascii")
+        row = {
+            "cache_key": cache_key,
+            "updated_at": payload_dict.get("updated_at", datetime.now().strftime("%Y-%m-%d %H:%M")),
+            "data_b64": b64_str,
+        }
+        resp = requests.post(
+            f"{url}/rest/v1/nba_cache",
+            headers=supabase_headers(key, prefer="resolution=merge-duplicates,return=minimal"),
+            params={"on_conflict": "cache_key"},
+            json=row,
+            timeout=25,
+        )
+        return resp.status_code in (200, 201, 204)
+    except Exception:
+        return False
+
+@st.cache_data(ttl=300)
+def load_json_from_supabase_cache(cache_key):
+    url, key = get_supabase_config()
+    if not url:
+        return None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/nba_cache",
+            headers=supabase_headers(key),
+            params={"select": "updated_at,data_b64", "cache_key": f"eq.{cache_key}"},
+            timeout=20,
+        )
+        if resp.status_code == 200 and resp.json():
+            row = resp.json()[0]
+            raw_bytes = gzip.decompress(base64.b64decode(row["data_b64"]))
+            return json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+def load_persistent_cache(filepath, supa_key):
+    """Lee primero de Supabase (sincronizado entre PC y teléfono) y usa disco local como respaldo."""
+    cloud = load_json_from_supabase_cache(supa_key)
+    if cloud:
+        return cloud, "☁️ Supabase"
+    local = load_disk_cache(filepath)
+    if local:
+        return local, "💾 Local"
+    return None, None
+
+def registrar_consumo_sgo(num_eventos):
+    """Lleva un conteo mensual aproximado de objetos descargados de SportsGameOdds."""
+    mes_actual = datetime.now().strftime("%Y-%m")
+    stats, _ = load_persistent_cache("cache_sgo_usage.json", "sgo_usage_stats")
+    if not stats or stats.get("month") != mes_actual:
+        stats = {"month": mes_actual, "objects_used": 0, "calls": 0}
+    stats["objects_used"] = int(stats.get("objects_used", 0)) + int(num_eventos)
+    stats["calls"] = int(stats.get("calls", 0)) + 1
+    stats["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    try:
+        with open("cache_sgo_usage.json", "w", encoding="utf-8") as f:
+            json.dump(stats, f)
+    except Exception:
+        pass
+    save_json_to_supabase_cache("sgo_usage_stats", stats)
+    load_json_from_supabase_cache.clear()
+    return stats
 
 # ==========================================================
 # REPORTE DE LESIONES NBA EN VIVO (ESPN JSON GRATIS)
@@ -366,24 +479,20 @@ def get_teammates_out(team_full_name, exclude_player, team_inj_map):
     ]
 
 # ==========================================================
-# CONECTOR 1: SPORTSGAMEODDS v2 (SIN CUOTAS FALSAS DE RELLENO)
+# CONECTOR 1: SPORTSGAMEODDS v2 (MODO AHORRO: SOLO HOY + SUPABASE)
 # ==========================================================
-def fetch_sgo_events(api_key, force_refresh=False):
-    if not force_refresh:
-        cached = load_disk_cache(CACHE_SGO_EVENTS_FILE)
-        if cached:
-            return cached["data"], cached["remaining"], None, cached["updated_at"]
-
+def fetch_sgo_events(api_key, solo_hoy=True):
     ahora = datetime.now(timezone.utc)
     desde = ahora - timedelta(hours=4)
-    hasta = ahora + timedelta(hours=40)
+    # 18h captura toda la jornada de hoy sin duplicar con los partidos de mañana (ahorra ~50% cuota)
+    hasta = ahora + timedelta(hours=18 if solo_hoy else 38)
 
     params = {
         "leagueID": "NBA",
         "oddsAvailable": "true",
         "startsAfter": desde.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "startsBefore": hasta.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "limit": 16
+        "limit": 14 if solo_hoy else 20
     }
     try:
         resp = requests.get(SGO_EVENTS_URL, params=params, headers={"X-Api-Key": api_key}, timeout=25)
@@ -396,8 +505,11 @@ def fetch_sgo_events(api_key, force_refresh=False):
 
     payload = resp.json()
     events = payload.get("data", []) if isinstance(payload, dict) else []
-    save_disk_cache(CACHE_SGO_EVENTS_FILE, events, remaining, markets=["all"])
-    return events, remaining, None, datetime.now().strftime("%Y-%m-%d %H:%M")
+    saved = save_disk_cache(CACHE_SGO_EVENTS_FILE, events, remaining, markets=["all"])
+    save_json_to_supabase_cache("sgo_events_cache", saved)
+    registrar_consumo_sgo(len(events))
+    load_json_from_supabase_cache.clear()
+    return events, remaining, None, saved["updated_at"]
 
 def parse_sgo_game_odds(ev):
     teams_blk = ev.get("teams", {})
@@ -520,10 +632,6 @@ def parse_sgo_game_odds(ev):
     return res
 
 def parse_sgo_player_props(ev):
-    """
-    Extrae Player Props reales de SportsGameOdds SIN inventar cuotas faltantes.
-    Marca claramente si la línea es 2-Way (Over y Under reales) o solo 1 lado.
-    """
     players_dict = ev.get("players", {})
     odds_dict = ev.get("odds", {})
     if not isinstance(players_dict, dict) or not isinstance(odds_dict, dict):
@@ -628,14 +736,9 @@ def parse_sgo_player_props(ev):
     return sorted(cleaned, key=lambda x: (x["player"], x["stat"], x["line"]))
 
 # ==========================================================
-# CONECTOR 2: THE ODDS API v4 (SIN CUOTAS FALSAS DE RELLENO)
+# CONECTOR 2: THE ODDS API v4 (RESPALDO CON CACHÉ SUPABASE)
 # ==========================================================
-def fetch_odds_games(api_key, force_refresh=False):
-    if not force_refresh:
-        cached = load_disk_cache(CACHE_ODDS_GAMES_FILE)
-        if cached:
-            return cached["data"], cached["remaining"], None, cached["updated_at"]
-
+def fetch_odds_games(api_key):
     url = f"{ODDS_BASE_URL}/odds"
     params = {
         "apiKey": api_key,
@@ -652,12 +755,15 @@ def fetch_odds_games(api_key, force_refresh=False):
     if resp.status_code != 200:
         return [], remaining, f"HTTP {resp.status_code}: {resp.text[:250]}", None
     data = resp.json()
-    save_disk_cache(CACHE_ODDS_GAMES_FILE, data, remaining, markets=["h2h", "spreads", "totals"])
-    return data, remaining, None, datetime.now().strftime("%Y-%m-%d %H:%M")
+    saved = save_disk_cache(CACHE_ODDS_GAMES_FILE, data, remaining, markets=["h2h", "spreads", "totals"])
+    save_json_to_supabase_cache("odds_games_cache", saved)
+    load_json_from_supabase_cache.clear()
+    return data, remaining, None, saved["updated_at"]
 
 def fetch_event_player_props(api_key, event_id, markets_list, force_refresh=False):
     cache_file = f"cache_props_{event_id}.json"
-    cached = load_disk_cache(cache_file)
+    supa_key = f"odds_props_{event_id}"
+    cached, _ = load_persistent_cache(cache_file, supa_key)
 
     if not force_refresh and cached:
         cached_markets = set(cached.get("markets", []))
@@ -686,7 +792,9 @@ def fetch_event_player_props(api_key, event_id, markets_list, force_refresh=Fals
     if resp.status_code != 200:
         return {}, remaining, f"HTTP {resp.status_code}: {resp.text[:250]}", False
     data = resp.json()
-    save_disk_cache(cache_file, data, remaining, markets=markets_to_fetch)
+    saved = save_disk_cache(cache_file, data, remaining, markets=markets_to_fetch)
+    save_json_to_supabase_cache(supa_key, saved)
+    load_json_from_supabase_cache.clear()
     return data, remaining, None, False
 
 def parse_odds_game_odds(game):
@@ -916,7 +1024,6 @@ def get_league_team_metrics(season):
 
 @st.cache_data(ttl=1800)
 def get_all_season_player_gamelogs(season):
-    """Lee todos los gamelogs desde Supabase (<1s) o usa LeagueGameLog local como respaldo."""
     df, _ = load_df_from_supabase_cache(f"gamelogs_{season}")
     if df.empty:
         try:
@@ -1015,7 +1122,6 @@ def calcular_prob_over_modelo(linea, proj, std_dev, stat_col):
     return min(0.99, max(0.01, 1.0 - norm_cdf(linea, proj, std_dev))), "Normal"
 
 def calcular_ev_kelly(prob_real, cuota, bankroll, kelly_frac=0.25):
-    """Si la cuota no existe (<= 1.01), devuelve EV=-999 para jamás recomendar ese lado."""
     if not cuota or cuota <= 1.01 or prob_real <= 0.0:
         return 0.0, -999.0, 0.0
     prob_imp = 1.0 / cuota
@@ -1129,7 +1235,6 @@ def evaluar_prop_pro(
     if pd.isna(std_min):
         std_min = 3.0
 
-    # Solo elegir lados con cuota real (> 1.01)
     if cuota_over > 1.01 and (cuota_under <= 1.01 or ev_o >= ev_u):
         lado = "OVER"
     elif cuota_under > 1.01:
@@ -1184,7 +1289,6 @@ def simular_partido_montecarlo_pro(h_row, a_row, n_sims=10000, rho=0.25):
     return sims[:, 0], sims[:, 1], mean_h, mean_a, exp_pace
 
 def evaluar_partido_para_top(game_obj, df_teams, bankroll, kelly_frac):
-    """Evalúa ML Local, ML Visitante, Spread y Total O/U solo si tienen cuotas reales."""
     hm = match_team_in_df(game_obj["home"], df_teams)
     am = match_team_in_df(game_obj["away"], df_teams)
     if not hm or not am:
@@ -1262,25 +1366,26 @@ def color_ev_cell(val):
     return "background-color: #7f0000; color: white"
 
 # ==========================================================
-# SIDEBAR GLOBAL
+# SIDEBAR GLOBAL (CON CONTROL DE AHORRO DE CUOTA)
 # ==========================================================
-st.sidebar.title("⚙️ Configuración Quant v3.4")
+st.sidebar.title("⚙️ Configuración Quant v3.5")
 has_supa = bool(get_supabase_config()[0])
-st.sidebar.caption("☁️ DB: Supabase conectado" if has_supa else "💾 Modo Local (SQLite)")
+st.sidebar.caption("☁️ DB + Caché: Supabase conectado" if has_supa else "💾 Modo Local (SQLite)")
 
 season_sel = st.sidebar.selectbox("📅 Temporada NBA", ["2026-27", "2025-26", "2024-25"], index=0)
 
 if has_supa:
     nba_sync_ts = get_nba_cache_updated_at(season_sel)
     if nba_sync_ts:
-        st.sidebar.caption(f"📊 Stats NBA en Supabase: **{nba_sync_ts}**")
+        st.sidebar.caption(f"📊 Stats NBA: **{nba_sync_ts}**")
     else:
         st.sidebar.warning(f"Sin stats `{season_sel}` en Supabase. Corre `python sync_nba.py` en tu PC.")
-    if st.sidebar.button("🔄 Recargar Stats NBA (Supabase)", width="stretch"):
+    if st.sidebar.button("🔄 Recargar Stats NBA (0 cuota)", width="stretch"):
         get_nba_cache_updated_at.clear()
         get_league_team_metrics.clear()
         get_all_season_player_gamelogs.clear()
         get_player_gamelog.clear()
+        load_json_from_supabase_cache.clear()
         st.rerun()
 
 proveedor_api = st.sidebar.radio(
@@ -1293,7 +1398,7 @@ api_key = st.sidebar.text_input(
     f"🔑 API Key ({proveedor_api})",
     value=DEFAULT_API_KEY,
     type="password",
-    help="Ya está precargada desde Secrets. Solo se usa al presionar Actualizar."
+    help="Precargada desde Secrets. Solo se usa al presionar Actualizar."
 )
 
 bankroll = st.sidebar.number_input("💰 Bankroll Actual (Bs / USD)", min_value=10.0, value=200.0, step=10.0)
@@ -1303,51 +1408,63 @@ kelly_frac = st.sidebar.slider("Fracción de Kelly (0.25 = Conservador)", 0.10, 
 st.sidebar.caption(f"1 Unidad (1U) = **{unidad_val:.2f}**")
 
 st.sidebar.markdown("---")
-st.sidebar.subheader(f"📡 Control {proveedor_api}")
+st.sidebar.subheader(f"🛡️ Ahorro de Cuota ({proveedor_api})")
 odds_games_parsed = []
 
 if proveedor_api == "SportsGameOdds":
-    cached_sgo = load_disk_cache(CACHE_SGO_EVENTS_FILE)
+    cached_sgo, cache_src = load_persistent_cache(CACHE_SGO_EVENTS_FILE, "sgo_events_cache")
+    usage_stats, _ = load_persistent_cache("cache_sgo_usage.json", "sgo_usage_stats")
+    mes_hoy = datetime.now().strftime("%Y-%m")
+    usados_mes = usage_stats.get("objects_used", 0) if (usage_stats and usage_stats.get("month") == mes_hoy) else 0
+    st.sidebar.progress(min(1.0, usados_mes / SGO_MONTHLY_LIMIT), text=f"Uso mes ({mes_hoy}): {usados_mes} / {SGO_MONTHLY_LIMIT} obj.")
+
+    solo_hoy_chk = st.sidebar.checkbox("Solo jornada de hoy (ahorra ~50% cuota)", value=True)
+    mins_ago = minutos_desde_actualizacion(cached_sgo.get("updated_at") if cached_sgo else None)
+    en_cooldown = mins_ago < REFRESH_COOLDOWN_MIN
+    forzar_sgo = st.sidebar.checkbox(f"Forzar aunque actualicé hace {mins_ago}m", value=False) if en_cooldown else True
+
     if st.sidebar.button("🔄 Actualizar Cartelera + Props (SGO)", width="stretch"):
         if not api_key:
             st.sidebar.error("Pega tu API Key arriba primero.")
+        elif en_cooldown and not forzar_sgo:
+            st.sidebar.warning(f"Ya actualizaste hace {mins_ago} min (espera {REFRESH_COOLDOWN_MIN - mins_ago} min o marca 'Forzar').")
         else:
-            raw_ev, rem_sgo, err_sgo, upd_at = fetch_sgo_events(api_key, force_refresh=True)
+            raw_ev, rem_sgo, err_sgo, upd_at = fetch_sgo_events(api_key, solo_hoy=solo_hoy_chk)
             if err_sgo:
                 st.sidebar.error(f"Error SGO: {err_sgo}")
             else:
-                st.sidebar.success(f"Actualizado ({upd_at}) | {len(raw_ev)} partidos con props")
-                cached_sgo = load_disk_cache(CACHE_SGO_EVENTS_FILE)
+                st.sidebar.success(f"Guardado en nube ({upd_at}) | {len(raw_ev)} partidos")
+                st.rerun()
 
     if cached_sgo:
         odds_games_parsed = [parse_sgo_game_odds(ev) for ev in cached_sgo["data"]]
-        st.sidebar.caption(f"💾 Caché SGO activo ({cached_sgo['updated_at']}) | {len(odds_games_parsed)} partidos")
+        st.sidebar.caption(f"{cache_src} ({cached_sgo['updated_at']}) | {len(odds_games_parsed)} partidos · **0 cuota al leer**")
     else:
-        st.sidebar.info("Pulsa 'Actualizar Cartelera + Props (SGO)' una vez al día.")
+        st.sidebar.info("Sin caché en nube. Pulsa Actualizar una vez al día.")
 else:
-    cached_games = load_disk_cache(CACHE_ODDS_GAMES_FILE)
+    cached_games, cache_src = load_persistent_cache(CACHE_ODDS_GAMES_FILE, "odds_games_cache")
     if st.sidebar.button("🔄 Actualizar Cartelera (3 créditos)", width="stretch"):
         if not api_key:
             st.sidebar.error("Pega tu API Key arriba primero.")
         else:
-            raw_odds, rem_credits, err_msg, upd_at = fetch_odds_games(api_key, force_refresh=True)
+            raw_odds, rem_credits, err_msg, upd_at = fetch_odds_games(api_key)
             if err_msg:
                 st.sidebar.error(f"Error The Odds API: {err_msg}")
             else:
                 st.sidebar.success(f"Actualizado ({upd_at}) | Restantes: **{rem_credits}**")
-                cached_games = load_disk_cache(CACHE_ODDS_GAMES_FILE)
+                st.rerun()
 
     if cached_games:
         odds_games_parsed = [parse_odds_game_odds(g) for g in cached_games["data"]]
-        st.sidebar.caption(f"💾 Caché activo ({cached_games['updated_at']}) | Créditos: **{cached_games['remaining']}**")
+        st.sidebar.caption(f"{cache_src} ({cached_games['updated_at']}) | Créditos: **{cached_games['remaining']}**")
     else:
         st.sidebar.info("Pulsa 'Actualizar Cartelera' una vez al día.")
 
 # ==========================================================
 # CARGA BASE
 # ==========================================================
-st.title("🏀 NBA Quant Analyzer v3.4 Pro")
-st.caption(f"Temporada {season_sel} | Fuente: {proveedor_api} · Stats vía Supabase · Solo Líneas Reales · Top Picks · Monte Carlo")
+st.title("🏀 NBA Quant Analyzer v3.5 Pro")
+st.caption(f"Temporada {season_sel} | Fuente: {proveedor_api} · Caché Persistente en Supabase · Modo Ahorro · Solo Líneas Reales")
 
 df_teams = get_league_team_metrics(season_sel)
 all_players, norm_players_map = get_all_players()
@@ -1371,7 +1488,7 @@ tab_top, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
 # ==========================================================
 with tab_top:
     st.subheader("🏆 Top Mejores Apuestas del Día (Solo Líneas Reales)")
-    st.caption("Escanea toda la jornada NBA, descarta líneas de un solo lado (hitos falsos) y prioriza líneas principales 2-Way como las de Stake.com.")
+    st.caption("Usa las cuotas cacheadas en Supabase (0 consumo de API al buscar) y descarta líneas de un solo lado.")
 
     if not odds_games_parsed:
         st.warning(f"Primero presiona **🔄 Actualizar Cartelera** ({proveedor_api}) en la barra lateral izquierda para bajar los partidos de hoy.")
@@ -1402,7 +1519,7 @@ with tab_top:
         uno_por_entidad = ck2.checkbox("Máx. 1 pick por jugador/partido", value=True)
         min_casas = ck3.slider("Mínimo de casas ofreciendo la línea", 1, 5, 1)
 
-        st.caption(f"📋 Partidos cargados hoy: **{len(odds_games_parsed)}** | Fuente: **{proveedor_api}**")
+        st.caption(f"📋 Partidos cargados hoy: **{len(odds_games_parsed)}** | Fuente: **{proveedor_api}** | Consumo al buscar: **0 cuota**")
 
         if st.button(f"⚡ Buscar Top {top_n} Mejores Apuestas de Hoy", type="primary", width="stretch"):
             all_candidates = []
@@ -1413,7 +1530,7 @@ with tab_top:
                 df_all_logs = get_all_season_player_gamelogs(season_sel)
 
             if df_all_logs.empty and modo_picks != "Solo Partidos (Monte Carlo)":
-                st.error("⚠️ No se encontraron estadísticas de jugadores (NBA.com bloquea servidores en la nube). Ejecuta `python sync_nba.py` en tu PC y luego pulsa **🔄 Recargar Stats NBA (Supabase)** en la barra lateral.")
+                st.error("⚠️ No se encontraron estadísticas de jugadores. Ejecuta `python sync_nba.py` en tu PC y luego pulsa **🔄 Recargar Stats NBA (0 cuota)** en la barra lateral.")
             else:
                 logs_by_pid = {}
                 if not df_all_logs.empty and "PLAYER_ID" in df_all_logs.columns:
@@ -1434,7 +1551,7 @@ with tab_top:
                         if g_obj.get("provider") == "SportsGameOdds":
                             props_g = parse_sgo_player_props(g_obj["_raw_sgo"])
                         else:
-                            c_ev = load_disk_cache(f"cache_props_{g_obj['id']}.json")
+                            c_ev, _ = load_persistent_cache(f"cache_props_{g_obj['id']}.json", f"odds_props_{g_obj['id']}")
                             if c_ev:
                                 props_g = parse_odds_player_props(c_ev["data"])
                             else:
@@ -1544,7 +1661,7 @@ with tab_top:
             df_top_show = df_filt.head(top_n).reset_index(drop=True)
 
             if df_top_show.empty:
-                st.info("Ningún pick real supera los filtros actuales. Prueba bajar un poco el EV mínimo, Hit L10 o desmarcar 2-Way para revisar líneas de 1 lado.")
+                st.info("Ningún pick real supera los filtros actuales. Prueba bajar un poco el EV mínimo, Hit L10 o desmarcar 2-Way.")
             else:
                 st.markdown(f"### 🥇 Top {len(df_top_show)} Mejores Apuestas de Hoy")
 
@@ -1650,20 +1767,20 @@ with tab2:
         f1, f2, f3, f4 = st.columns(4)
         forzar_api = False if is_sgo else f1.checkbox("Forzar descarga nueva", value=False)
         if is_sgo:
-            f1.caption("⚡ SGO: caché local (0 créditos extra).")
+            f1.caption("⚡ SGO: caché nube (0 cuota extra).")
         solo_2w_scan = f2.checkbox("Solo líneas 2-Way (O/U reales)", value=True, key="scan_2w")
         ocultar_out = f3.checkbox("Ocultar Out / Doubtful", value=True)
         solo_positivos = f4.checkbox("Solo grados A+, A y B", value=False)
 
         if is_sgo:
-            btn_label = "🚀 Escanear Props del Partido (0 créditos extra)"
+            btn_label = "🚀 Escanear Props del Partido (0 cuota extra)"
         else:
             cache_file = f"cache_props_{game_obj['id']}.json"
-            cached_ev = load_disk_cache(cache_file)
+            cached_ev, _ = load_persistent_cache(cache_file, f"odds_props_{game_obj['id']}")
             req_api_markets = [REVERSE_MARKET_MAP[m] for m in stat_filter]
             cache_covers_all = bool(cached_ev and set(req_api_markets).issubset(set(cached_ev.get("markets", []))))
             btn_label = (
-                "🚀 Escanear desde Caché Local (0 créditos)"
+                "🚀 Escanear desde Caché (0 créditos)"
                 if (cache_covers_all and not forzar_api)
                 else f"🚀 Descargar y Escanear ({len(req_api_markets)} créditos aprox.)"
             )
@@ -1678,11 +1795,11 @@ with tab2:
 
                 if is_sgo:
                     props_raw = parse_sgo_player_props(game_obj["_raw_sgo"])
-                    origen = "⚡ SportsGameOdds (Caché local - 0 créditos extra)"
+                    origen = "☁️ SportsGameOdds (Caché Supabase - 0 cuota extra)"
                 else:
                     req_api_markets = [REVERSE_MARKET_MAP[m] for m in stat_filter]
                     cache_file = f"cache_props_{game_obj['id']}.json"
-                    cached_ev = load_disk_cache(cache_file)
+                    cached_ev, _ = load_persistent_cache(cache_file, f"odds_props_{game_obj['id']}")
                     cache_covers_all = bool(cached_ev and set(req_api_markets).issubset(set(cached_ev.get("markets", []))))
                     if (not cache_covers_all or forzar_api) and not api_key:
                         err_s = "Pega tu API Key en la barra lateral para descargar estos mercados."
@@ -1693,7 +1810,7 @@ with tab2:
                             )
                         if not err_s:
                             props_raw = parse_odds_player_props(ev_data)
-                            origen = "💾 Caché Local (0 créditos)" if from_cache else f"📡 The Odds API (Restantes: {rem_s})"
+                            origen = "☁️ Caché (0 créditos)" if from_cache else f"📡 The Odds API (Restantes: {rem_s})"
 
                 if err_s:
                     st.error(f"Error al obtener props: {err_s}")
@@ -1708,7 +1825,7 @@ with tab2:
                         with st.spinner("Evaluando jugadores con estadísticas NBA..."):
                             df_all_logs_check = get_all_season_player_gamelogs(season_sel)
                             if df_all_logs_check.empty:
-                                st.error("⚠️ No se pudieron cargar las estadísticas de jugadores. Ejecuta `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)** en la barra lateral.")
+                                st.error("⚠️ No se pudieron cargar las estadísticas de jugadores. Ejecuta `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (0 cuota)**.")
                                 gamelog_cache = {}
                             else:
                                 unique_players = sorted(list({p["player"] for p in props_filtrados}))
@@ -1869,7 +1986,7 @@ with tab3:
 
         if df_p.empty or len(df_p) < 3:
             if get_all_season_player_gamelogs(season_sel).empty:
-                st.error("⚠️ No hay estadísticas sincronizadas en Supabase para esta temporada. Corre `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)**.")
+                st.error("⚠️ No hay estadísticas sincronizadas en Supabase para esta temporada. Corre `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (0 cuota)**.")
             else:
                 st.warning("No hay suficientes partidos registrados esta temporada para este jugador.")
         else:
@@ -2044,7 +2161,7 @@ with tab4:
     st.subheader("🛡️ Ranking Defensivo y Ritmo de Equipos (Detector de Spots)")
     st.caption("Identifica los equipos más rápidos (Pace alto) y las defensas más permisivas por estadística antes de buscar props.")
     if df_teams.empty:
-        st.warning("No se pudieron cargar las métricas de equipos. Si estás en la web, ejecuta `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)**.")
+        st.warning("No se pudieron cargar las métricas de equipos. Corre `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (0 cuota)**.")
     else:
         m_sort = st.selectbox(
             "Ordenar por (mayor = defensa más permisiva / ritmo más rápido):",
