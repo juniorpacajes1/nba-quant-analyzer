@@ -1,3 +1,6 @@
+import base64
+import gzip
+import io
 import json
 import math
 import os
@@ -13,12 +16,12 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 from nba_api.live.nba.endpoints import scoreboard
-from nba_api.stats.endpoints import leaguedashteamstats, leaguegamelog, playergamelog
+from nba_api.stats.endpoints import leaguedashteamstats, leaguegamelog
 from nba_api.stats.static import players, teams
 
-# --- CONFIGURACIÓN GENERAL (100% LOCAL) ---
+# --- CONFIGURACIÓN GENERAL ---
 st.set_page_config(
-    page_title="NBA Quant Analyzer v3.3 Pro (Local)",
+    page_title="NBA Quant Analyzer v3.4 Pro",
     page_icon="🏀",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -34,6 +37,7 @@ try:
     DEFAULT_API_KEY = str(st.secrets.get("SGO_API_KEY", "")).strip()
 except Exception:
     DEFAULT_API_KEY = ""
+
 DB_PATH = "apuestas_nba.db"
 CACHE_ODDS_GAMES_FILE = "cache_odds_games.json"
 CACHE_SGO_EVENTS_FILE = "cache_sgo_events.json"
@@ -183,9 +187,12 @@ def guardar_apuesta(tipo, seleccion, cuota, stake):
             "estado": "Pendiente",
             "ganancia_neta": 0.0,
         }
-        resp = requests.post(f"{url}/rest/v1/apuestas", headers=supabase_headers(key), json=payload, timeout=15)
-        if resp.status_code not in (200, 201):
-            st.error(f"Error guardando en Supabase ({resp.status_code}): {resp.text}")
+        try:
+            resp = requests.post(f"{url}/rest/v1/apuestas", headers=supabase_headers(key), json=payload, timeout=15)
+            if resp.status_code not in (200, 201):
+                st.error(f"Error guardando en Supabase ({resp.status_code}): {resp.text}")
+        except Exception as e:
+            st.error(f"Error de conexión con Supabase: {e}")
         return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -205,15 +212,18 @@ def actualizar_estado_apuesta(bet_id, nuevo_estado, cuota, stake):
         ganancia = 0.0
     url, key = get_supabase_config()
     if url:
-        resp = requests.patch(
-            f"{url}/rest/v1/apuestas",
-            headers=supabase_headers(key),
-            params={"id": f"eq.{int(bet_id)}"},
-            json={"estado": nuevo_estado, "ganancia_neta": ganancia},
-            timeout=15,
-        )
-        if resp.status_code not in (200, 204):
-            st.error(f"Error actualizando en Supabase ({resp.status_code}): {resp.text}")
+        try:
+            resp = requests.patch(
+                f"{url}/rest/v1/apuestas",
+                headers=supabase_headers(key),
+                params={"id": f"eq.{int(bet_id)}"},
+                json={"estado": nuevo_estado, "ganancia_neta": ganancia},
+                timeout=15,
+            )
+            if resp.status_code not in (200, 204):
+                st.error(f"Error actualizando en Supabase ({resp.status_code}): {resp.text}")
+        except Exception as e:
+            st.error(f"Error de conexión con Supabase: {e}")
         return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -224,14 +234,17 @@ def actualizar_estado_apuesta(bet_id, nuevo_estado, cuota, stake):
 def eliminar_apuesta(bet_id):
     url, key = get_supabase_config()
     if url:
-        resp = requests.delete(
-            f"{url}/rest/v1/apuestas",
-            headers=supabase_headers(key),
-            params={"id": f"eq.{int(bet_id)}"},
-            timeout=15,
-        )
-        if resp.status_code not in (200, 204):
-            st.error(f"Error eliminando en Supabase ({resp.status_code}): {resp.text}")
+        try:
+            resp = requests.delete(
+                f"{url}/rest/v1/apuestas",
+                headers=supabase_headers(key),
+                params={"id": f"eq.{int(bet_id)}"},
+                timeout=15,
+            )
+            if resp.status_code not in (200, 204):
+                st.error(f"Error eliminando en Supabase ({resp.status_code}): {resp.text}")
+        except Exception as e:
+            st.error(f"Error de conexión con Supabase: {e}")
         return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -264,6 +277,7 @@ def cargar_apuestas():
     return df
 
 init_db()
+
 # ==========================================================
 # CACHÉ EN DISCO (0 CRÉDITOS AL REINICIAR)
 # ==========================================================
@@ -823,8 +837,46 @@ def parse_odds_player_props(event_data):
     return sorted(cleaned, key=lambda x: (x["player"], x["stat"], x["line"]))
 
 # ==========================================================
-# FUNCIONES DE DATOS NBA (CON CARGA MASIVA ULTRA-RÁPIDA)
+# FUNCIONES DE DATOS NBA (SUPABASE CACHE PRIMERO -> NBA_API RESPALDO)
 # ==========================================================
+def load_df_from_supabase_cache(cache_key):
+    url, key = get_supabase_config()
+    if not url:
+        return pd.DataFrame(), None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/nba_cache",
+            headers=supabase_headers(key),
+            params={"select": "updated_at,data_b64", "cache_key": f"eq.{cache_key}"},
+            timeout=20,
+        )
+        if resp.status_code == 200 and resp.json():
+            row = resp.json()[0]
+            raw_bytes = gzip.decompress(base64.b64decode(row["data_b64"]))
+            df = pd.read_csv(io.BytesIO(raw_bytes), dtype={"GAME_ID": str})
+            return df, row.get("updated_at")
+    except Exception:
+        pass
+    return pd.DataFrame(), None
+
+@st.cache_data(ttl=1800)
+def get_nba_cache_updated_at(season):
+    url, key = get_supabase_config()
+    if not url:
+        return None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/nba_cache",
+            headers=supabase_headers(key),
+            params={"select": "updated_at", "cache_key": f"eq.gamelogs_{season}"},
+            timeout=10,
+        )
+        if resp.status_code == 200 and resp.json():
+            return resp.json()[0].get("updated_at")
+    except Exception:
+        pass
+    return None
+
 @st.cache_data(ttl=3600)
 def get_all_players():
     active = players.get_active_players()
@@ -839,15 +891,18 @@ def get_team_maps():
     full_to_abbr = {t["full_name"]: t["abbreviation"] for t in t_list}
     return abbr_to_full, full_to_abbr
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=1800)
 def get_league_team_metrics(season):
+    df_supa, _ = load_df_from_supabase_cache(f"teams_{season}")
+    if not df_supa.empty:
+        return df_supa
     try:
         adv = leaguedashteamstats.LeagueDashTeamStats(
-            season=season, measure_type_detailed_defense="Advanced", per_mode_detailed="PerGame", timeout=30
+            season=season, measure_type_detailed_defense="Advanced", per_mode_detailed="PerGame", timeout=12
         ).get_data_frames()[0][["TEAM_ID", "TEAM_NAME", "GP", "W", "L", "OFF_RATING", "DEF_RATING", "NET_RATING", "PACE"]]
 
         opp = leaguedashteamstats.LeagueDashTeamStats(
-            season=season, measure_type_detailed_defense="Opponent", per_mode_detailed="PerGame", timeout=30
+            season=season, measure_type_detailed_defense="Opponent", per_mode_detailed="PerGame", timeout=12
         ).get_data_frames()[0][["TEAM_ID", "OPP_PTS", "OPP_REB", "OPP_AST", "OPP_FG3M"]]
 
         df = adv.merge(opp, on="TEAM_ID")
@@ -861,28 +916,37 @@ def get_league_team_metrics(season):
 
 @st.cache_data(ttl=1800)
 def get_all_season_player_gamelogs(season):
-    """Descarga los gamelogs de TODOS los jugadores de la NBA en 1 sola llamada (~3s)."""
-    try:
-        lg = leaguegamelog.LeagueGameLog(
-            season=season,
-            player_or_team_abbreviation="P",
-            timeout=40
-        )
-        df = lg.get_data_frames()[0]
-        if df.empty:
+    """Lee todos los gamelogs desde Supabase (<1s) o usa LeagueGameLog local como respaldo."""
+    df, _ = load_df_from_supabase_cache(f"gamelogs_{season}")
+    if df.empty:
+        try:
+            lg = leaguegamelog.LeagueGameLog(
+                season=season,
+                player_or_team_abbreviation="P",
+                timeout=12
+            )
+            df = lg.get_data_frames()[0]
+        except Exception:
             return pd.DataFrame()
-        df["MIN_NUM"] = df["MIN"].apply(parse_minutes)
-        df["GAME_DATE_DT"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
-        df["PRA"] = df["PTS"] + df["REB"] + df["AST"]
-        df["PR"] = df["PTS"] + df["REB"]
-        df["PA"] = df["PTS"] + df["AST"]
-        df["RA"] = df["REB"] + df["AST"]
-        df["LOC"] = df["MATCHUP"].apply(lambda x: "Local" if "vs." in str(x) else "Visitante")
-        df["OPP_ABBR"] = df["MATCHUP"].apply(lambda x: str(x).split()[-1])
-        df = df.sort_values(by="GAME_DATE_DT", ascending=False).reset_index(drop=True)
-        return df
-    except Exception:
+
+    if df.empty:
         return pd.DataFrame()
+
+    if "PLAYER_ID" in df.columns:
+        df["PLAYER_ID"] = pd.to_numeric(df["PLAYER_ID"], errors="coerce")
+    for stat_c in ["PTS", "REB", "AST", "FG3M"]:
+        if stat_c in df.columns:
+            df[stat_c] = pd.to_numeric(df[stat_c], errors="coerce").fillna(0.0)
+
+    df["MIN_NUM"] = df["MIN"].apply(parse_minutes)
+    df["GAME_DATE_DT"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
+    df["PRA"] = df["PTS"] + df["REB"] + df["AST"]
+    df["PR"] = df["PTS"] + df["REB"]
+    df["PA"] = df["PTS"] + df["AST"]
+    df["RA"] = df["REB"] + df["AST"]
+    df["LOC"] = df["MATCHUP"].apply(lambda x: "Local" if "vs." in str(x) else "Visitante")
+    df["OPP_ABBR"] = df["MATCHUP"].apply(lambda x: str(x).split()[-1])
+    return df.sort_values(by="GAME_DATE_DT", ascending=False).reset_index(drop=True)
 
 @st.cache_data(ttl=1800)
 def get_player_gamelog(player_id, season):
@@ -891,24 +955,7 @@ def get_player_gamelog(player_id, season):
         sub = df_bulk[df_bulk["PLAYER_ID"] == player_id].copy()
         if not sub.empty:
             return sub.reset_index(drop=True)
-
-    try:
-        gamelog = playergamelog.PlayerGameLog(player_id=player_id, season=season, timeout=30)
-        df = gamelog.get_data_frames()[0]
-        if df.empty:
-            return df
-        df["MIN_NUM"] = df["MIN"].apply(parse_minutes)
-        df["GAME_DATE_DT"] = pd.to_datetime(df["GAME_DATE"], errors="coerce")
-        df["PRA"] = df["PTS"] + df["REB"] + df["AST"]
-        df["PR"] = df["PTS"] + df["REB"]
-        df["PA"] = df["PTS"] + df["AST"]
-        df["RA"] = df["REB"] + df["AST"]
-        df["LOC"] = df["MATCHUP"].apply(lambda x: "Local" if "vs." in str(x) else "Visitante")
-        df["OPP_ABBR"] = df["MATCHUP"].apply(lambda x: str(x).split()[-1])
-        df = df.sort_values(by="GAME_DATE_DT", ascending=False).reset_index(drop=True)
-        return df
-    except Exception:
-        return pd.DataFrame()
+    return pd.DataFrame()
 
 @st.cache_data(ttl=300)
 def get_today_games():
@@ -1217,10 +1264,25 @@ def color_ev_cell(val):
 # ==========================================================
 # SIDEBAR GLOBAL
 # ==========================================================
-st.sidebar.title("⚙️ Configuración Quant v3.3")
-st.sidebar.caption("☁️ DB: Supabase conectado" if get_supabase_config()[0] else "💾 Modo Local (SQLite)")
+st.sidebar.title("⚙️ Configuración Quant v3.4")
+has_supa = bool(get_supabase_config()[0])
+st.sidebar.caption("☁️ DB: Supabase conectado" if has_supa else "💾 Modo Local (SQLite)")
 
 season_sel = st.sidebar.selectbox("📅 Temporada NBA", ["2026-27", "2025-26", "2024-25"], index=0)
+
+if has_supa:
+    nba_sync_ts = get_nba_cache_updated_at(season_sel)
+    if nba_sync_ts:
+        st.sidebar.caption(f"📊 Stats NBA en Supabase: **{nba_sync_ts}**")
+    else:
+        st.sidebar.warning(f"Sin stats `{season_sel}` en Supabase. Corre `python sync_nba.py` en tu PC.")
+    if st.sidebar.button("🔄 Recargar Stats NBA (Supabase)", width="stretch"):
+        get_nba_cache_updated_at.clear()
+        get_league_team_metrics.clear()
+        get_all_season_player_gamelogs.clear()
+        get_player_gamelog.clear()
+        st.rerun()
+
 proveedor_api = st.sidebar.radio(
     "📡 Proveedor de Cuotas",
     ["SportsGameOdds", "The Odds API"],
@@ -1231,7 +1293,7 @@ api_key = st.sidebar.text_input(
     f"🔑 API Key ({proveedor_api})",
     value=DEFAULT_API_KEY,
     type="password",
-    help="Ya está precargada. Solo se usa al presionar Actualizar."
+    help="Ya está precargada desde Secrets. Solo se usa al presionar Actualizar."
 )
 
 bankroll = st.sidebar.number_input("💰 Bankroll Actual (Bs / USD)", min_value=10.0, value=200.0, step=10.0)
@@ -1284,8 +1346,8 @@ else:
 # ==========================================================
 # CARGA BASE
 # ==========================================================
-st.title("🏀 NBA Quant Analyzer v3.3 Pro")
-st.caption(f"Temporada {season_sel} | Fuente: {proveedor_api} · Solo Líneas Reales (Sin Cuotas Falsas) · Top Picks · Monte Carlo")
+st.title("🏀 NBA Quant Analyzer v3.4 Pro")
+st.caption(f"Temporada {season_sel} | Fuente: {proveedor_api} · Stats vía Supabase · Solo Líneas Reales · Top Picks · Monte Carlo")
 
 df_teams = get_league_team_metrics(season_sel)
 all_players, norm_players_map = get_all_players()
@@ -1347,103 +1409,106 @@ with tab_top:
             juegos_con_props = 0
             juegos_sin_cache = 0
 
-            with st.spinner("Descargando estadísticas de toda la NBA en 1 sola llamada (LeagueGameLog)..."):
+            with st.spinner("Cargando estadísticas de jugadores NBA..."):
                 df_all_logs = get_all_season_player_gamelogs(season_sel)
 
-            logs_by_pid = {}
-            if not df_all_logs.empty and "PLAYER_ID" in df_all_logs.columns:
-                logs_by_pid = {pid: grp.reset_index(drop=True) for pid, grp in df_all_logs.groupby("PLAYER_ID")}
-
-            prog_top = st.progress(0, text="Analizando todos los partidos de la jornada...")
-            total_games = len(odds_games_parsed)
-
-            for g_idx, g_obj in enumerate(odds_games_parsed):
-                partido_short = f"{g_obj['away'].split()[-1]} @ {g_obj['home'].split()[-1]}"
-                prog_top.progress((g_idx + 1) / max(1, total_games), text=f"Evaluando {partido_short} ({g_idx+1}/{total_games})...")
-
-                if modo_picks in ("Player Props + Partidos", "Solo Partidos (Monte Carlo)") and not df_teams.empty:
-                    all_candidates.extend(evaluar_partido_para_top(g_obj, df_teams, bankroll, kelly_frac))
-
-                if modo_picks in ("Player Props + Partidos", "Solo Player Props") and top_markets:
-                    props_g = []
-                    if g_obj.get("provider") == "SportsGameOdds":
-                        props_g = parse_sgo_player_props(g_obj["_raw_sgo"])
-                    else:
-                        c_ev = load_disk_cache(f"cache_props_{g_obj['id']}.json")
-                        if c_ev:
-                            props_g = parse_odds_player_props(c_ev["data"])
-                        else:
-                            juegos_sin_cache += 1
-
-                    if props_g:
-                        juegos_con_props += 1
-
-                    for prop in props_g:
-                        if prop["stat"] not in top_markets:
-                            continue
-                        matched_name = match_nba_player(prop["player"], norm_players_map)
-                        if not matched_name:
-                            continue
-                        pid = all_players[matched_name]
-                        df_p = logs_by_pid.get(pid)
-                        if df_p is None or len(df_p) < 4:
-                            continue
-
-                        salud_badge, _ = get_player_injury_badge(matched_name, player_inj_map)
-                        if "Out" in salud_badge or "Doubtful" in salud_badge:
-                            continue
-
-                        res = evaluar_prop_pro(
-                            df_p, prop["stat"], prop["line"], prop["over"], prop["under"],
-                            bankroll, kelly_frac, df_teams, abbr_to_full,
-                            home_team=g_obj["home"], away_team=g_obj["away"]
-                        )
-                        if res["lado"] == "NONE" or res["ev_pick"] <= 0:
-                            continue
-
-                        best_book = prop["over_book"] if res["lado"] == "OVER" else prop["under_book"]
-                        if best_book == "N/A" or res["cuota_pick"] <= 1.01:
-                            continue
-
-                        prob_pick = (res["prob_over"] if res["lado"] == "OVER" else res["prob_under"]) * 100.0
-                        hit_l10_pick = res["hit_l10_pick"] * 100.0
-                        comp_out = get_teammates_out(res["player_team"], matched_name, team_inj_map)
-                        grado = asignar_grado(res["ev_pick"], hit_l10_pick, res["std_min"], salud_badge)
-                        score_q = calcular_score_quant(res["ev_pick"], hit_l10_pick, prob_pick, res["std_min"], salud_badge)
-
-                        all_candidates.append({
-                            "Score": score_q,
-                            "Grado": grado,
-                            "Tipo": "Player Prop",
-                            "Partido": partido_short,
-                            "Entidad": matched_name,
-                            "Pick": f"{res['lado']} {prop['line']} {prop['stat']}",
-                            "Mercado": prop["stat"],
-                            "Mejor Casa": best_book,
-                            "Casas": prop.get("books_seen", 1),
-                            "2-Way": prop.get("is_two_way", False),
-                            "Cuota": round(res["cuota_pick"], 2),
-                            "Proyección": f"{res['proj']:.1f}",
-                            "Prob. %": round(prob_pick, 1),
-                            "Hit L10 %": round(hit_l10_pick, 0),
-                            "Min L5": round(res["min_l5"], 1),
-                            "Salud": salud_badge,
-                            "Bajas Eq.": f"{len(comp_out)} Out" if comp_out else "0",
-                            "EV %": round(res["ev_pick"], 2),
-                            "Stake Kelly": round(res["stake_pick"], 2),
-                            "Matchup": res["matchup_txt"]
-                        })
-
-            prog_top.empty()
-
-            if not all_candidates:
-                st.warning("No se encontraron picks positivos con cuotas reales. Verifica si las casas ya publicaron líneas para hoy.")
+            if df_all_logs.empty and modo_picks != "Solo Partidos (Monte Carlo)":
+                st.error("⚠️ No se encontraron estadísticas de jugadores (NBA.com bloquea servidores en la nube). Ejecuta `python sync_nba.py` en tu PC y luego pulsa **🔄 Recargar Stats NBA (Supabase)** en la barra lateral.")
             else:
-                st.session_state["top_day_raw"] = pd.DataFrame(all_candidates)
-                info_extra = f" | Props reales en {juegos_con_props}/{total_games} partidos."
-                if juegos_sin_cache > 0:
-                    info_extra += f" ({juegos_sin_cache} partidos sin caché de props en The Odds API)."
-                st.success(f"Análisis global completado: **{len(all_candidates)}** líneas reales con EV+ evaluadas{info_extra}")
+                logs_by_pid = {}
+                if not df_all_logs.empty and "PLAYER_ID" in df_all_logs.columns:
+                    logs_by_pid = {pid: grp.reset_index(drop=True) for pid, grp in df_all_logs.groupby("PLAYER_ID")}
+
+                prog_top = st.progress(0, text="Analizando todos los partidos de la jornada...")
+                total_games = len(odds_games_parsed)
+
+                for g_idx, g_obj in enumerate(odds_games_parsed):
+                    partido_short = f"{g_obj['away'].split()[-1]} @ {g_obj['home'].split()[-1]}"
+                    prog_top.progress((g_idx + 1) / max(1, total_games), text=f"Evaluando {partido_short} ({g_idx+1}/{total_games})...")
+
+                    if modo_picks in ("Player Props + Partidos", "Solo Partidos (Monte Carlo)") and not df_teams.empty:
+                        all_candidates.extend(evaluar_partido_para_top(g_obj, df_teams, bankroll, kelly_frac))
+
+                    if modo_picks in ("Player Props + Partidos", "Solo Player Props") and top_markets:
+                        props_g = []
+                        if g_obj.get("provider") == "SportsGameOdds":
+                            props_g = parse_sgo_player_props(g_obj["_raw_sgo"])
+                        else:
+                            c_ev = load_disk_cache(f"cache_props_{g_obj['id']}.json")
+                            if c_ev:
+                                props_g = parse_odds_player_props(c_ev["data"])
+                            else:
+                                juegos_sin_cache += 1
+
+                        if props_g:
+                            juegos_con_props += 1
+
+                        for prop in props_g:
+                            if prop["stat"] not in top_markets:
+                                continue
+                            matched_name = match_nba_player(prop["player"], norm_players_map)
+                            if not matched_name:
+                                continue
+                            pid = all_players[matched_name]
+                            df_p = logs_by_pid.get(pid)
+                            if df_p is None or len(df_p) < 4:
+                                continue
+
+                            salud_badge, _ = get_player_injury_badge(matched_name, player_inj_map)
+                            if "Out" in salud_badge or "Doubtful" in salud_badge:
+                                continue
+
+                            res = evaluar_prop_pro(
+                                df_p, prop["stat"], prop["line"], prop["over"], prop["under"],
+                                bankroll, kelly_frac, df_teams, abbr_to_full,
+                                home_team=g_obj["home"], away_team=g_obj["away"]
+                            )
+                            if res["lado"] == "NONE" or res["ev_pick"] <= 0:
+                                continue
+
+                            best_book = prop["over_book"] if res["lado"] == "OVER" else prop["under_book"]
+                            if best_book == "N/A" or res["cuota_pick"] <= 1.01:
+                                continue
+
+                            prob_pick = (res["prob_over"] if res["lado"] == "OVER" else res["prob_under"]) * 100.0
+                            hit_l10_pick = res["hit_l10_pick"] * 100.0
+                            comp_out = get_teammates_out(res["player_team"], matched_name, team_inj_map)
+                            grado = asignar_grado(res["ev_pick"], hit_l10_pick, res["std_min"], salud_badge)
+                            score_q = calcular_score_quant(res["ev_pick"], hit_l10_pick, prob_pick, res["std_min"], salud_badge)
+
+                            all_candidates.append({
+                                "Score": score_q,
+                                "Grado": grado,
+                                "Tipo": "Player Prop",
+                                "Partido": partido_short,
+                                "Entidad": matched_name,
+                                "Pick": f"{res['lado']} {prop['line']} {prop['stat']}",
+                                "Mercado": prop["stat"],
+                                "Mejor Casa": best_book,
+                                "Casas": prop.get("books_seen", 1),
+                                "2-Way": prop.get("is_two_way", False),
+                                "Cuota": round(res["cuota_pick"], 2),
+                                "Proyección": f"{res['proj']:.1f}",
+                                "Prob. %": round(prob_pick, 1),
+                                "Hit L10 %": round(hit_l10_pick, 0),
+                                "Min L5": round(res["min_l5"], 1),
+                                "Salud": salud_badge,
+                                "Bajas Eq.": f"{len(comp_out)} Out" if comp_out else "0",
+                                "EV %": round(res["ev_pick"], 2),
+                                "Stake Kelly": round(res["stake_pick"], 2),
+                                "Matchup": res["matchup_txt"]
+                            })
+
+                prog_top.empty()
+
+                if not all_candidates:
+                    st.warning("No se encontraron picks positivos con cuotas reales. Verifica si las casas ya publicaron líneas para hoy.")
+                else:
+                    st.session_state["top_day_raw"] = pd.DataFrame(all_candidates)
+                    info_extra = f" | Props reales en {juegos_con_props}/{total_games} partidos."
+                    if juegos_sin_cache > 0:
+                        info_extra += f" ({juegos_sin_cache} partidos sin caché de props en The Odds API)."
+                    st.success(f"Análisis global completado: **{len(all_candidates)}** líneas reales con EV+ evaluadas{info_extra}")
 
         if "top_day_raw" in st.session_state and not st.session_state["top_day_raw"].empty:
             df_all_top = st.session_state["top_day_raw"].copy()
@@ -1640,64 +1705,70 @@ with tab2:
                     if not props_filtrados:
                         st.warning("Aún no hay Player Props publicados para los mercados seleccionados en este partido.")
                     else:
-                        with st.spinner("Evaluando jugadores con estadísticas de NBA.com..."):
-                            unique_players = sorted(list({p["player"] for p in props_filtrados}))
-                            gamelog_cache = {}
-                            for p_name in unique_players:
-                                matched = match_nba_player(p_name, norm_players_map)
-                                if matched:
-                                    df_g = get_player_gamelog(all_players[matched], season_sel)
-                                    if not df_g.empty and len(df_g) >= 3:
-                                        gamelog_cache[p_name] = (matched, df_g)
+                        with st.spinner("Evaluando jugadores con estadísticas NBA..."):
+                            df_all_logs_check = get_all_season_player_gamelogs(season_sel)
+                            if df_all_logs_check.empty:
+                                st.error("⚠️ No se pudieron cargar las estadísticas de jugadores. Ejecuta `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)** en la barra lateral.")
+                                gamelog_cache = {}
+                            else:
+                                unique_players = sorted(list({p["player"] for p in props_filtrados}))
+                                gamelog_cache = {}
+                                for p_name in unique_players:
+                                    matched = match_nba_player(p_name, norm_players_map)
+                                    if matched:
+                                        df_g = get_player_gamelog(all_players[matched], season_sel)
+                                        if not df_g.empty and len(df_g) >= 3:
+                                            gamelog_cache[p_name] = (matched, df_g)
 
-                        resultados = []
-                        for prop in props_filtrados:
-                            if prop["player"] not in gamelog_cache:
-                                continue
-                            matched_name, df_p = gamelog_cache[prop["player"]]
-                            res = evaluar_prop_pro(
-                                df_p, prop["stat"], prop["line"], prop["over"], prop["under"],
-                                bankroll, kelly_frac, df_teams, abbr_to_full,
-                                home_team=game_obj["home"], away_team=game_obj["away"]
-                            )
-                            if res["lado"] == "NONE":
-                                continue
-                            best_book = prop["over_book"] if res["lado"] == "OVER" else prop["under_book"]
-                            if best_book == "N/A" or res["cuota_pick"] <= 1.01:
-                                continue
+                        if gamelog_cache:
+                            resultados = []
+                            for prop in props_filtrados:
+                                if prop["player"] not in gamelog_cache:
+                                    continue
+                                matched_name, df_p = gamelog_cache[prop["player"]]
+                                res = evaluar_prop_pro(
+                                    df_p, prop["stat"], prop["line"], prop["over"], prop["under"],
+                                    bankroll, kelly_frac, df_teams, abbr_to_full,
+                                    home_team=game_obj["home"], away_team=game_obj["away"]
+                                )
+                                if res["lado"] == "NONE":
+                                    continue
+                                best_book = prop["over_book"] if res["lado"] == "OVER" else prop["under_book"]
+                                if best_book == "N/A" or res["cuota_pick"] <= 1.01:
+                                    continue
 
-                            salud_badge, _ = get_player_injury_badge(matched_name, player_inj_map)
-                            comp_out = get_teammates_out(res["player_team"], matched_name, team_inj_map)
-                            novig_p = prop["novig_over"] if res["lado"] == "OVER" else prop["novig_under"]
-                            prob_pick = res["prob_over"] if res["lado"] == "OVER" else res["prob_under"]
-                            grado = asignar_grado(res["ev_pick"], res["hit_l10_pick"] * 100, res["std_min"], salud_badge)
+                                salud_badge, _ = get_player_injury_badge(matched_name, player_inj_map)
+                                comp_out = get_teammates_out(res["player_team"], matched_name, team_inj_map)
+                                novig_p = prop["novig_over"] if res["lado"] == "OVER" else prop["novig_under"]
+                                prob_pick = res["prob_over"] if res["lado"] == "OVER" else res["prob_under"]
+                                grado = asignar_grado(res["ev_pick"], res["hit_l10_pick"] * 100, res["std_min"], salud_badge)
 
-                            resultados.append({
-                                "Grado": grado,
-                                "Jugador": matched_name,
-                                "Salud": salud_badge,
-                                "Bajas Eq.": f"{len(comp_out)} Out" if comp_out else "0",
-                                "Pick": f"{res['lado']} {prop['line']} {prop['stat']}",
-                                "2-Way": prop.get("is_two_way", False),
-                                "Mejor Casa": best_book,
-                                "Casas": prop.get("books_seen", 1),
-                                "Cuota": round(res["cuota_pick"], 2),
-                                "Proy.": round(res["proj"], 1),
-                                "Modelo %": round(prob_pick * 100, 1),
-                                "NoVig Mkt %": round(novig_p * 100, 1),
-                                "Hit L10 %": round(res["hit_l10_pick"] * 100, 0),
-                                "Min L5": round(res["min_l5"], 1),
-                                "B2B": "⚠️ Sí" if res["es_b2b"] else "No",
-                                "Matchup": res["matchup_txt"],
-                                "Mercado": prop["stat"],
-                                "Dist.": res["dist_name"],
-                                "EV %": round(res["ev_pick"], 2),
-                                "Stake Kelly": round(res["stake_pick"], 2)
-                            })
+                                resultados.append({
+                                    "Grado": grado,
+                                    "Jugador": matched_name,
+                                    "Salud": salud_badge,
+                                    "Bajas Eq.": f"{len(comp_out)} Out" if comp_out else "0",
+                                    "Pick": f"{res['lado']} {prop['line']} {prop['stat']}",
+                                    "2-Way": prop.get("is_two_way", False),
+                                    "Mejor Casa": best_book,
+                                    "Casas": prop.get("books_seen", 1),
+                                    "Cuota": round(res["cuota_pick"], 2),
+                                    "Proy.": round(res["proj"], 1),
+                                    "Modelo %": round(prob_pick * 100, 1),
+                                    "NoVig Mkt %": round(novig_p * 100, 1),
+                                    "Hit L10 %": round(res["hit_l10_pick"] * 100, 0),
+                                    "Min L5": round(res["min_l5"], 1),
+                                    "B2B": "⚠️ Sí" if res["es_b2b"] else "No",
+                                    "Matchup": res["matchup_txt"],
+                                    "Mercado": prop["stat"],
+                                    "Dist.": res["dist_name"],
+                                    "EV %": round(res["ev_pick"], 2),
+                                    "Stake Kelly": round(res["stake_pick"], 2)
+                                })
 
-                        df_scan = pd.DataFrame(resultados).sort_values(by="EV %", ascending=False).reset_index(drop=True) if resultados else pd.DataFrame()
-                        st.session_state["scan_results"] = df_scan
-                        st.success(f"Escaneo completo: {len(df_scan)} líneas reales | Origen: **{origen}**")
+                            df_scan = pd.DataFrame(resultados).sort_values(by="EV %", ascending=False).reset_index(drop=True) if resultados else pd.DataFrame()
+                            st.session_state["scan_results"] = df_scan
+                            st.success(f"Escaneo completo: {len(df_scan)} líneas reales | Origen: **{origen}**")
 
         if "scan_results" in st.session_state and not st.session_state["scan_results"].empty:
             df_res = st.session_state["scan_results"]
@@ -1797,7 +1868,10 @@ with tab3:
             df_p = get_player_gamelog(all_players[player_name], season_sel)
 
         if df_p.empty or len(df_p) < 3:
-            st.warning("No hay suficientes partidos registrados esta temporada para este jugador.")
+            if get_all_season_player_gamelogs(season_sel).empty:
+                st.error("⚠️ No hay estadísticas sincronizadas en Supabase para esta temporada. Corre `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)**.")
+            else:
+                st.warning("No hay suficientes partidos registrados esta temporada para este jugador.")
         else:
             p_abbr = str(df_p.iloc[0]["MATCHUP"]).split()[0]
             p_team_full = abbr_to_full.get(p_abbr, "")
@@ -1970,7 +2044,7 @@ with tab4:
     st.subheader("🛡️ Ranking Defensivo y Ritmo de Equipos (Detector de Spots)")
     st.caption("Identifica los equipos más rápidos (Pace alto) y las defensas más permisivas por estadística antes de buscar props.")
     if df_teams.empty:
-        st.warning("No se pudieron cargar las métricas de equipos.")
+        st.warning("No se pudieron cargar las métricas de equipos. Si estás en la web, ejecuta `python sync_nba.py` en tu PC y pulsa **🔄 Recargar Stats NBA (Supabase)**.")
     else:
         m_sort = st.selectbox(
             "Ordenar por (mayor = defensa más permisiva / ritmo más rápido):",
@@ -2027,7 +2101,7 @@ with tab5:
 with tab6:
     st.subheader("⚔️ Simulador Monte Carlo Pro (10,000 simulaciones bivariadas)")
     if df_teams.empty:
-        st.warning("No se pudieron cargar las estadísticas avanzadas de los equipos.")
+        st.warning("No se pudieron cargar las estadísticas avanzadas de los equipos. Corre `python sync_nba.py` en tu PC y recarga Stats NBA.")
     else:
         t_names = sorted(df_teams["TEAM_NAME"].tolist())
         idx_h, idx_a, def_ou, def_ml_h, def_sp = 0, 1, 226.5, 1.85, -3.5
@@ -2155,7 +2229,7 @@ with tab7:
         st.dataframe(pd.DataFrame(filas_esc), width="stretch", hide_index=True)
 
 # ==========================================================
-# TAB 8: BANKROLL, ANALYTICS Y EXPORTACIÓN CSV (SQLITE LOCAL)
+# TAB 8: BANKROLL, ANALYTICS Y EXPORTACIÓN CSV
 # ==========================================================
 with tab8:
     st.subheader("📊 Control de Bankroll, Unidades y Analytics de ROI")
