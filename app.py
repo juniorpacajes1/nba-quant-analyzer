@@ -126,9 +126,33 @@ def detectar_descanso(df_p):
     return max(0, dias), es_b2b
 
 # ==========================================================
-# BASE DE DATOS LOCAL (SQLITE)
+# BASE DE DATOS HÍBRIDA: SUPABASE (NUBE) + SQLITE (LOCAL)
 # ==========================================================
+def get_supabase_config():
+    try:
+        url = str(st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
+        if url.endswith("/rest/v1"):
+            url = url[:-8]
+        key = str(st.secrets.get("SUPABASE_KEY", "")).strip()
+        if url and key:
+            return url, key
+    except Exception:
+        pass
+    return None, None
+
+def supabase_headers(key):
+    headers = {
+        "apikey": key,
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
 def init_db():
+    if get_supabase_config()[0]:
+        return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("""
@@ -147,12 +171,27 @@ def init_db():
     conn.close()
 
 def guardar_apuesta(tipo, seleccion, cuota, stake):
+    fecha = datetime.now().strftime("%Y-%m-%d %H:%M")
+    url, key = get_supabase_config()
+    if url:
+        payload = {
+            "fecha": fecha,
+            "tipo": tipo,
+            "seleccion": seleccion,
+            "cuota": float(cuota),
+            "stake": float(stake),
+            "estado": "Pendiente",
+            "ganancia_neta": 0.0,
+        }
+        resp = requests.post(f"{url}/rest/v1/apuestas", headers=supabase_headers(key), json=payload, timeout=15)
+        if resp.status_code not in (200, 201):
+            st.error(f"Error guardando en Supabase ({resp.status_code}): {resp.text}")
+        return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    fecha = datetime.now().strftime("%Y-%m-%d %H:%M")
     c.execute(
         "INSERT INTO apuestas (fecha, tipo, seleccion, cuota, stake, estado, ganancia_neta) VALUES (?, ?, ?, ?, ?, 'Pendiente', 0.0)",
-        (fecha, tipo, seleccion, float(cuota), float(stake))
+        (fecha, tipo, seleccion, float(cuota), float(stake)),
     )
     conn.commit()
     conn.close()
@@ -164,6 +203,18 @@ def actualizar_estado_apuesta(bet_id, nuevo_estado, cuota, stake):
         ganancia = round(-float(stake), 2)
     else:
         ganancia = 0.0
+    url, key = get_supabase_config()
+    if url:
+        resp = requests.patch(
+            f"{url}/rest/v1/apuestas",
+            headers=supabase_headers(key),
+            params={"id": f"eq.{int(bet_id)}"},
+            json={"estado": nuevo_estado, "ganancia_neta": ganancia},
+            timeout=15,
+        )
+        if resp.status_code not in (200, 204):
+            st.error(f"Error actualizando en Supabase ({resp.status_code}): {resp.text}")
+        return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("UPDATE apuestas SET estado = ?, ganancia_neta = ? WHERE id = ?", (nuevo_estado, ganancia, int(bet_id)))
@@ -171,6 +222,17 @@ def actualizar_estado_apuesta(bet_id, nuevo_estado, cuota, stake):
     conn.close()
 
 def eliminar_apuesta(bet_id):
+    url, key = get_supabase_config()
+    if url:
+        resp = requests.delete(
+            f"{url}/rest/v1/apuestas",
+            headers=supabase_headers(key),
+            params={"id": f"eq.{int(bet_id)}"},
+            timeout=15,
+        )
+        if resp.status_code not in (200, 204):
+            st.error(f"Error eliminando en Supabase ({resp.status_code}): {resp.text}")
+        return
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("DELETE FROM apuestas WHERE id = ?", (int(bet_id),))
@@ -178,13 +240,30 @@ def eliminar_apuesta(bet_id):
     conn.close()
 
 def cargar_apuestas():
+    cols = ["id", "fecha", "tipo", "seleccion", "cuota", "stake", "estado", "ganancia_neta"]
+    url, key = get_supabase_config()
+    if url:
+        try:
+            resp = requests.get(
+                f"{url}/rest/v1/apuestas",
+                headers=supabase_headers(key),
+                params={"select": "*", "order": "id.desc"},
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                return pd.DataFrame(data) if data else pd.DataFrame(columns=cols)
+            st.error(f"Error leyendo Supabase ({resp.status_code}): {resp.text}")
+            return pd.DataFrame(columns=cols)
+        except Exception as e:
+            st.error(f"No se pudo conectar con Supabase: {e}")
+            return pd.DataFrame(columns=cols)
     conn = sqlite3.connect(DB_PATH)
     df = pd.read_sql_query("SELECT * FROM apuestas ORDER BY id DESC", conn)
     conn.close()
     return df
 
 init_db()
-
 # ==========================================================
 # CACHÉ EN DISCO (0 CRÉDITOS AL REINICIAR)
 # ==========================================================
@@ -1139,7 +1218,7 @@ def color_ev_cell(val):
 # SIDEBAR GLOBAL
 # ==========================================================
 st.sidebar.title("⚙️ Configuración Quant v3.3")
-st.sidebar.caption("💾 Modo Local (SQLite: apuestas_nba.db)")
+st.sidebar.caption("☁️ DB: Supabase conectado" if get_supabase_config()[0] else "💾 Modo Local (SQLite)")
 
 season_sel = st.sidebar.selectbox("📅 Temporada NBA", ["2026-27", "2025-26", "2024-25"], index=0)
 proveedor_api = st.sidebar.radio(
