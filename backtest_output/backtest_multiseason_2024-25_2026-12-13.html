@@ -1,0 +1,350 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NBA Quant Analyzer - Backtest Report</title>
+    <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #0e1117; color: #fafafa;
+            margin: 0; padding: 20px; line-height: 1.6;
+        }
+        .container { max-width: 1400px; margin: 0 auto; }
+        h1 { color: #00d4aa; border-bottom: 2px solid #00d4aa; padding-bottom: 10px; }
+        h2 { color: #ff6b6b; margin-top: 40px; }
+        h3 { color: #4ecdc4; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px; margin: 20px 0; }
+        .card {
+            background: #1a1f2e; border-radius: 12px; padding: 20px;
+            border: 1px solid #2d3748; box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+        }
+        .metric { font-size: 2rem; font-weight: 700; color: #00d4aa; }
+        .metric-label { font-size: 0.85rem; color: #a0aec0; text-transform: uppercase; letter-spacing: 0.05em; }
+        .metric.negative { color: #fc8181; }
+        .metric.warning { color: #f6e05e; }
+        table { width: 100%; border-collapse: collapse; margin: 15px 0; font-size: 0.9rem; }
+        th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #2d3748; }
+        th { background: #1a1f2e; color: #4ecdc4; font-weight: 600; }
+        tr:hover { background: #23293a; }
+        .badge {
+            display: inline-block; padding: 4px 10px; border-radius: 20px;
+            font-size: 0.75rem; font-weight: 600; text-transform: uppercase;
+        }
+        .badge-a { background: #00d4aa22; color: #00d4aa; border: 1px solid #00d4aa; }
+        .badge-b { background: #4ecdc422; color: #4ecdc4; border: 1px solid #4ecdc4; }
+        .badge-c { background: #f6e05e22; color: #f6e05e; border: 1px solid #f6e05e; }
+        .badge-pass { background: #fc818122; color: #fc8181; border: 1px solid #fc8181; }
+        .plot-container { width: 100%; margin: 20px 0; }
+        .section { margin: 40px 0; }
+        .footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid #2d3748; color: #718096; font-size: 0.85rem; }
+        .alert { padding: 15px; border-radius: 8px; margin: 15px 0; }
+        .alert-success { background: #00d4aa22; border: 1px solid #00d4aa; }
+        .alert-warning { background: #f6e05e22; border: 1px solid #f6e05e; }
+        .alert-danger { background: #fc818122; border: 1px solid #fc8181; }
+        pre { background: #0d1117; padding: 15px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🏀 NBA Quant Analyzer — Backtest Report</h1>
+        <p style="color: #a0aec0;">2024-25 | 75942 predictions | 2024-10-22 to 2025-04-13</p>
+
+        <!-- EXECUTIVE SUMMARY -->
+        <section class="section">
+            <h2>📊 Executive Summary</h2>
+            <div class="grid">
+                <div class="card">
+                    <div class="metric-label">Total Predictions</div>
+                    <div class="metric">75942</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Unique Players</div>
+                    <div class="metric">537</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Date Range</div>
+                    <div class="metric" style="font-size: 1.2rem;">2024-10-22 to 2025-04-13</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">MAE (pts)</div>
+                    <div class="metric">5.29</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">RMSE (pts)</div>
+                    <div class="metric">9.56</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Bias</div>
+                    <div class="metric negative">-4.00</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Correlation</div>
+                    <div class="metric">0.367</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Brier Score (OVER)</div>
+                    <div class="metric">0.2003</div>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Hit Rate OVER</div>
+                    <div class="metric">0.0%</div>
+                </div>
+            </div>
+
+            
+        </section>
+
+        <!-- CALIBRATION -->
+        <section class="section">
+            <h2>🎯 Calibration Analysis</h2>
+            <div class="plot-container" id="calibration-all"></div>
+            <p style="color: #a0aec0; font-size: 0.9rem;">
+                Reliability diagrams show how well predicted probabilities match observed frequencies.
+                Points on the diagonal = perfect calibration. ECE (Expected Calibration Error) summarizes deviation.
+            </p>
+        </section>
+
+        <!-- PER STAT -->
+        <section class="section">
+            <h2>📈 Performance by Stat</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Stat</th><th>N</th><th>MAE</th><th>RMSE</th><th>Bias</th><th>Corr</th>
+                        <th>Brier</th><th>ECE</th><th>Hit Rate</th>
+                        
+                    </tr>
+                </thead>
+                <tbody>
+                    
+                    <tr>
+                        <td><strong>AST</strong></td>
+                        <td>25314</td>
+                        <td>2.43</td>
+                        <td>3.62</td>
+                        <td class="negative">-1.75</td>
+                        <td>0.440</td>
+                        <td>0.2014</td>
+                        <td>0.3452</td>
+                        <td>50.0%</td>
+                        
+                    </tr>
+                    
+                    <tr>
+                        <td><strong>PTS</strong></td>
+                        <td>25314</td>
+                        <td>9.90</td>
+                        <td>15.28</td>
+                        <td class="negative">-7.73</td>
+                        <td>0.361</td>
+                        <td>0.1904</td>
+                        <td>0.3266</td>
+                        <td>50.0%</td>
+                        
+                    </tr>
+                    
+                    <tr>
+                        <td><strong>REB</strong></td>
+                        <td>25314</td>
+                        <td>3.53</td>
+                        <td>5.23</td>
+                        <td class="negative">-2.51</td>
+                        <td>0.364</td>
+                        <td>0.2090</td>
+                        <td>0.3492</td>
+                        <td>50.0%</td>
+                        
+                    </tr>
+                    
+                </tbody>
+            </table>
+        </section>
+
+        <!-- PER GRADE -->
+        
+
+        <!-- MONTHLY -->
+        <section class="section">
+            <h2>📅 Monthly Performance</h2>
+            <div class="plot-container" id="monthly-chart"></div>
+            
+            <table>
+                <thead>
+                    <tr><th>Month</th><th>N</th><th>MAE</th><th>RMSE</th><th>Bias</th><th>Brier</th><th>Hit Rate</th><th>ECE</th></tr>
+                </thead>
+                <tbody>
+                    
+                    <tr>
+                        <td>2024-10</td>
+                        <td>4206</td>
+                        <td>14.59</td>
+                        <td>18.46</td>
+                        <td class="negative">-14.58</td>
+                        <td>0.0012</td>
+                        <td>0.0%</td>
+                        <td>0.0141</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2024-11</td>
+                        <td>13035</td>
+                        <td>11.73</td>
+                        <td>16.84</td>
+                        <td class="negative">-11.00</td>
+                        <td>0.1007</td>
+                        <td>0.0%</td>
+                        <td>0.1655</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2024-12</td>
+                        <td>11907</td>
+                        <td>3.04</td>
+                        <td>5.18</td>
+                        <td class="negative">-1.30</td>
+                        <td>0.2591</td>
+                        <td>0.0%</td>
+                        <td>0.4289</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2025-01</td>
+                        <td>14424</td>
+                        <td>3.03</td>
+                        <td>5.22</td>
+                        <td class="negative">-1.50</td>
+                        <td>0.2418</td>
+                        <td>0.0%</td>
+                        <td>0.4112</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2025-02</td>
+                        <td>11058</td>
+                        <td>3.14</td>
+                        <td>5.40</td>
+                        <td class="negative">-1.59</td>
+                        <td>0.2413</td>
+                        <td>0.0%</td>
+                        <td>0.4079</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2025-03</td>
+                        <td>14886</td>
+                        <td>3.40</td>
+                        <td>6.15</td>
+                        <td class="negative">-2.01</td>
+                        <td>0.2235</td>
+                        <td>0.0%</td>
+                        <td>0.3852</td>
+                    </tr>
+                    
+                    <tr>
+                        <td>2025-04</td>
+                        <td>6426</td>
+                        <td>3.42</td>
+                        <td>5.66</td>
+                        <td class="negative">-2.20</td>
+                        <td>0.2059</td>
+                        <td>0.0%</td>
+                        <td>0.3648</td>
+                    </tr>
+                    
+                </tbody>
+            </table>
+            
+        </section>
+
+        <!-- STATISTICAL TESTS -->
+        <section class="section">
+            <h2>🔬 Statistical Tests</h2>
+            
+            <div class="card">
+                <h3>Bias Test</h3>
+                <pre>{
+  "interpretation": "Model has significant bias",
+  "p_value": 0.0,
+  "significant": true,
+  "t_statistic": -126.9960849562382
+}</pre>
+            </div>
+            
+            <div class="card">
+                <h3>Correlation Test</h3>
+                <pre>{
+  "correlation": 0.36670878731556816,
+  "p_value": 0.0,
+  "significant": true,
+  "t_statistic": 108.62177340349928
+}</pre>
+            </div>
+            
+            <div class="card">
+                <h3>Hosmer Lemeshow</h3>
+                <pre>{
+  "chi2": 25844.695605959612,
+  "dof": 10,
+  "p_value": 0.0,
+  "well_calibrated": false
+}</pre>
+            </div>
+            
+            <div class="card">
+                <h3>Brier Decomposition</h3>
+                <pre>{
+  "brier_score": 0.20026533650227155,
+  "reliability": 0.3403215033322748,
+  "resolution": -0.14005616683000324,
+  "uncertainty": 0.0
+}</pre>
+            </div>
+            
+        </section>
+
+        <!-- MODEL COMPARISON -->
+        
+        <section class="section">
+            <h2>🤖 Model Comparison</h2>
+            <table>
+                <thead>
+                    <tr><th>Model</th><th>N</th><th>MAE</th><th>RMSE</th><th>Bias</th><th>Brier</th><th>ECE</th></tr>
+                </thead>
+                <tbody>
+                    
+                    <tr>
+                        <td>Predictor</td>
+                        <td>75942</td>
+                        <td>5.29</td>
+                        <td>9.56</td>
+                        <td class="negative">-4.00</td>
+                        <td>0.2003</td>
+                        <td>0.3403</td>
+                    </tr>
+                    
+                </tbody>
+            </table>
+        </section>
+        
+
+        <div class="footer">
+            Generated by NBA Quant Analyzer Backtesting Framework<br>
+            Report timestamp: 2026-12-13 20:47:30
+        </div>
+    </div>
+
+    <script>
+        // Render calibration plot
+        var calData = {"data": [], "layout": {"height": 600, "showlegend": true, "template": {"data": {"bar": [{"error_x": {"color": "#f2f5fa"}, "error_y": {"color": "#f2f5fa"}, "marker": {"line": {"color": "rgb(17,17,17)", "width": 0.5}, "pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "bar"}], "barpolar": [{"marker": {"line": {"color": "rgb(17,17,17)", "width": 0.5}, "pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "barpolar"}], "carpet": [{"aaxis": {"endlinecolor": "#A2B1C6", "gridcolor": "#506784", "linecolor": "#506784", "minorgridcolor": "#506784", "startlinecolor": "#A2B1C6"}, "baxis": {"endlinecolor": "#A2B1C6", "gridcolor": "#506784", "linecolor": "#506784", "minorgridcolor": "#506784", "startlinecolor": "#A2B1C6"}, "type": "carpet"}], "choropleth": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "choropleth"}], "contour": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "contour"}], "contourcarpet": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "contourcarpet"}], "heatmap": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "heatmap"}], "histogram": [{"marker": {"pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "histogram"}], "histogram2d": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "histogram2d"}], "histogram2dcontour": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "histogram2dcontour"}], "mesh3d": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "mesh3d"}], "parcoords": [{"line": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "parcoords"}], "pie": [{"automargin": true, "type": "pie"}], "scatter": [{"marker": {"line": {"color": "#283442"}}, "type": "scatter"}], "scatter3d": [{"line": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatter3d"}], "scattercarpet": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattercarpet"}], "scattergeo": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattergeo"}], "scattergl": [{"marker": {"line": {"color": "#283442"}}, "type": "scattergl"}], "scattermap": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattermap"}], "scatterpolar": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterpolar"}], "scatterpolargl": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterpolargl"}], "scatterternary": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterternary"}], "surface": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "surface"}], "table": [{"cells": {"fill": {"color": "#506784"}, "line": {"color": "rgb(17,17,17)"}}, "header": {"fill": {"color": "#2a3f5f"}, "line": {"color": "rgb(17,17,17)"}}, "type": "table"}]}, "layout": {"annotationdefaults": {"arrowcolor": "#f2f5fa", "arrowhead": 0, "arrowwidth": 1}, "autotypenumbers": "strict", "coloraxis": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "colorscale": {"diverging": [[0, "#8e0152"], [0.1, "#c51b7d"], [0.2, "#de77ae"], [0.3, "#f1b6da"], [0.4, "#fde0ef"], [0.5, "#f7f7f7"], [0.6, "#e6f5d0"], [0.7, "#b8e186"], [0.8, "#7fbc41"], [0.9, "#4d9221"], [1, "#276419"]], "sequential": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "sequentialminus": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]]}, "colorway": ["#636efa", "#EF553B", "#00cc96", "#ab63fa", "#FFA15A", "#19d3f3", "#FF6692", "#B6E880", "#FF97FF", "#FECB52"], "font": {"color": "#f2f5fa"}, "geo": {"bgcolor": "rgb(17,17,17)", "lakecolor": "rgb(17,17,17)", "landcolor": "rgb(17,17,17)", "showlakes": true, "showland": true, "subunitcolor": "#506784"}, "hoverlabel": {"align": "left"}, "hovermode": "closest", "paper_bgcolor": "rgb(17,17,17)", "plot_bgcolor": "rgb(17,17,17)", "polar": {"angularaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "bgcolor": "rgb(17,17,17)", "radialaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}}, "scene": {"xaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}, "yaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}, "zaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}}, "shapedefaults": {"line": {"color": "#f2f5fa"}}, "sliderdefaults": {"bgcolor": "#C8D4E3", "bordercolor": "rgb(17,17,17)", "borderwidth": 1, "tickwidth": 0}, "ternary": {"aaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "baxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "bgcolor": "rgb(17,17,17)", "caxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}}, "title": {"x": 0.05}, "updatemenudefaults": {"bgcolor": "#506784", "borderwidth": 0}, "xaxis": {"automargin": true, "gridcolor": "#283442", "linecolor": "#506784", "ticks": "", "title": {"standoff": 15}, "zerolinecolor": "#283442", "zerolinewidth": 2}, "yaxis": {"automargin": true, "gridcolor": "#283442", "linecolor": "#506784", "ticks": "", "title": {"standoff": 15}, "zerolinecolor": "#283442", "zerolinewidth": 2}}}, "title": {"text": "Calibration Curves: All Stats (OVER)"}}};
+        Plotly.newPlot('calibration-all', calData.data, calData.layout, {responsive: true});
+
+        // Render monthly plot
+        var monthlyData = {"data": [{"line": {"color": "#ff6b6b", "width": 2}, "mode": "lines+markers", "name": "MAE", "type": "scatter", "x": ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04"], "y": {"bdata": "KCtIVO4rLUBJLRhyrnYnQO77pzDCSwhAvDbhw05DCEDHQfq5hx4JQA9V8nxkOgtAWZ7DbJVYC0A=", "dtype": "f8"}, "yaxis": "y"}, {"line": {"color": "#f6e05e", "width": 2}, "mode": "lines+markers", "name": "RMSE", "type": "scatter", "x": ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04"], "y": {"bdata": "bSOkqZl1MkDiKNkudtcwQKanLLqvtBRAV3C0oC7hFEAqAr8uU5wVQCfnZo7wlxhAULfXHjefFkA=", "dtype": "f8"}, "yaxis": "y"}, {"line": {"color": "#4ecdc4", "dash": "dot", "width": 2}, "mode": "lines+markers", "name": "Bias", "type": "scatter", "x": ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04"], "y": {"bdata": "4L/vEeUqLcCIkVrHbgImwGbCwRTw2/S/La5P5J4Q+L/rRwp4ZIP5v01dFkewEwDAu/M3qMyeAcA=", "dtype": "f8"}, "yaxis": "y2"}, {"line": {"color": "#00d4aa", "width": 2}, "mode": "lines+markers", "name": "Hit Rate OVER %", "type": "scatter", "x": ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04"], "y": {"bdata": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "dtype": "f8"}, "yaxis": "y3"}], "layout": {"height": 500, "hovermode": "x unified", "legend": {"orientation": "h", "x": 1, "xanchor": "right", "y": 1.02, "yanchor": "bottom"}, "template": {"data": {"bar": [{"error_x": {"color": "#f2f5fa"}, "error_y": {"color": "#f2f5fa"}, "marker": {"line": {"color": "rgb(17,17,17)", "width": 0.5}, "pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "bar"}], "barpolar": [{"marker": {"line": {"color": "rgb(17,17,17)", "width": 0.5}, "pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "barpolar"}], "carpet": [{"aaxis": {"endlinecolor": "#A2B1C6", "gridcolor": "#506784", "linecolor": "#506784", "minorgridcolor": "#506784", "startlinecolor": "#A2B1C6"}, "baxis": {"endlinecolor": "#A2B1C6", "gridcolor": "#506784", "linecolor": "#506784", "minorgridcolor": "#506784", "startlinecolor": "#A2B1C6"}, "type": "carpet"}], "choropleth": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "choropleth"}], "contour": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "contour"}], "contourcarpet": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "contourcarpet"}], "heatmap": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "heatmap"}], "histogram": [{"marker": {"pattern": {"fillmode": "overlay", "size": 10, "solidity": 0.2}}, "type": "histogram"}], "histogram2d": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "histogram2d"}], "histogram2dcontour": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "histogram2dcontour"}], "mesh3d": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "type": "mesh3d"}], "parcoords": [{"line": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "parcoords"}], "pie": [{"automargin": true, "type": "pie"}], "scatter": [{"marker": {"line": {"color": "#283442"}}, "type": "scatter"}], "scatter3d": [{"line": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatter3d"}], "scattercarpet": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattercarpet"}], "scattergeo": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattergeo"}], "scattergl": [{"marker": {"line": {"color": "#283442"}}, "type": "scattergl"}], "scattermap": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scattermap"}], "scatterpolar": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterpolar"}], "scatterpolargl": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterpolargl"}], "scatterternary": [{"marker": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "type": "scatterternary"}], "surface": [{"colorbar": {"outlinewidth": 0, "ticks": ""}, "colorscale": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "type": "surface"}], "table": [{"cells": {"fill": {"color": "#506784"}, "line": {"color": "rgb(17,17,17)"}}, "header": {"fill": {"color": "#2a3f5f"}, "line": {"color": "rgb(17,17,17)"}}, "type": "table"}]}, "layout": {"annotationdefaults": {"arrowcolor": "#f2f5fa", "arrowhead": 0, "arrowwidth": 1}, "autotypenumbers": "strict", "coloraxis": {"colorbar": {"outlinewidth": 0, "ticks": ""}}, "colorscale": {"diverging": [[0, "#8e0152"], [0.1, "#c51b7d"], [0.2, "#de77ae"], [0.3, "#f1b6da"], [0.4, "#fde0ef"], [0.5, "#f7f7f7"], [0.6, "#e6f5d0"], [0.7, "#b8e186"], [0.8, "#7fbc41"], [0.9, "#4d9221"], [1, "#276419"]], "sequential": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]], "sequentialminus": [[0.0, "#0d0887"], [0.1111111111111111, "#46039f"], [0.2222222222222222, "#7201a8"], [0.3333333333333333, "#9c179e"], [0.4444444444444444, "#bd3786"], [0.5555555555555556, "#d8576b"], [0.6666666666666666, "#ed7953"], [0.7777777777777778, "#fb9f3a"], [0.8888888888888888, "#fdca26"], [1.0, "#f0f921"]]}, "colorway": ["#636efa", "#EF553B", "#00cc96", "#ab63fa", "#FFA15A", "#19d3f3", "#FF6692", "#B6E880", "#FF97FF", "#FECB52"], "font": {"color": "#f2f5fa"}, "geo": {"bgcolor": "rgb(17,17,17)", "lakecolor": "rgb(17,17,17)", "landcolor": "rgb(17,17,17)", "showlakes": true, "showland": true, "subunitcolor": "#506784"}, "hoverlabel": {"align": "left"}, "hovermode": "closest", "paper_bgcolor": "rgb(17,17,17)", "plot_bgcolor": "rgb(17,17,17)", "polar": {"angularaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "bgcolor": "rgb(17,17,17)", "radialaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}}, "scene": {"xaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}, "yaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}, "zaxis": {"backgroundcolor": "rgb(17,17,17)", "gridcolor": "#506784", "gridwidth": 2, "linecolor": "#506784", "showbackground": true, "ticks": "", "zerolinecolor": "#C8D4E3"}}, "shapedefaults": {"line": {"color": "#f2f5fa"}}, "sliderdefaults": {"bgcolor": "#C8D4E3", "bordercolor": "rgb(17,17,17)", "borderwidth": 1, "tickwidth": 0}, "ternary": {"aaxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "baxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}, "bgcolor": "rgb(17,17,17)", "caxis": {"gridcolor": "#506784", "linecolor": "#506784", "ticks": ""}}, "title": {"x": 0.05}, "updatemenudefaults": {"bgcolor": "#506784", "borderwidth": 0}, "xaxis": {"automargin": true, "gridcolor": "#283442", "linecolor": "#506784", "ticks": "", "title": {"standoff": 15}, "zerolinecolor": "#283442", "zerolinewidth": 2}, "yaxis": {"automargin": true, "gridcolor": "#283442", "linecolor": "#506784", "ticks": "", "title": {"standoff": 15}, "zerolinecolor": "#283442", "zerolinewidth": 2}}}, "title": {"text": "Monthly Performance Trends"}, "xaxis": {"title": {"text": "Month"}}, "yaxis": {"side": "left", "title": {"text": "MAE / RMSE (pts)"}}, "yaxis2": {"overlaying": "y", "showgrid": false, "side": "right", "title": {"text": "Bias (pts)"}}, "yaxis3": {"overlaying": "y", "position": 0.95, "showgrid": false, "side": "right", "title": {"text": "Hit Rate %"}}}};
+        Plotly.newPlot('monthly-chart', monthlyData.data, monthlyData.layout, {responsive: true});
+    </script>
+</body>
+</html>

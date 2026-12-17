@@ -1,0 +1,11 @@
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+*.db
+cache_*.json
+__pycache__/
+*.pyc
+.agents/
+.claude/
+
